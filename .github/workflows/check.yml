@@ -5,7 +5,12 @@ on:
     # Every 5 minutes, 00:00-14:55 UTC = 5:30 AM-8:25 PM IST.
     # GitHub may start scheduled runs a few minutes late.
     - cron: "*/5 0-14 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: Send a test push and email instead of checking
+        type: boolean
+        default: false
 
 concurrency:
   group: ticket-check
@@ -28,7 +33,12 @@ jobs:
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
           # District blocks GitHub's servers; the match page is checked from a home connection.
           CHECKS: sitemap,news
-        run: python3 check.py
+        run: |
+          if [ "${{ inputs.test_alert }}" = "true" ]; then
+            python3 -c "import check; check.notify('TEST 6: email + push from GitHub', 'If you got this by email and on your phone, alerts work while your laptop is off.')"
+          else
+            python3 check.py
+          fi
 
       - name: Save state
         run: |
