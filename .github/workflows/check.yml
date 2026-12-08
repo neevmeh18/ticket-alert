@@ -1,0 +1,35 @@
+name: ticket-check
+
+on:
+  schedule:
+    # Every 5 minutes, 00:00-14:55 UTC = 5:30 AM-8:25 PM IST.
+    # GitHub may start scheduled runs a few minutes late.
+    - cron: "*/5 0-14 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ticket-check
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check District and news
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          ALERT_EMAILS: ${{ secrets.ALERT_EMAILS }}
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+        run: python3 check.py
+      - name: Save state
+        run: |
+          git config user.name "ticket-bot"
+          git config user.email "ticket-bot@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || (git commit -m "state" && git push)
