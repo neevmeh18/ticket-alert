@@ -37,7 +37,10 @@ UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130 Safari/537.36"
 )
-STATE_FILE = Path(__file__).with_name("state.json")
+STATE_FILE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
+# Hours (IST) to check in, e.g. "6-20". GitHub's schedule already limits its runs.
+ACTIVE_HOURS = os.environ.get("ACTIVE_HOURS")
+HEARTBEAT = os.environ.get("HEARTBEAT", "1") == "1"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 FAILURES_BEFORE_ALERT = 3
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
@@ -62,13 +65,24 @@ def event_status(html: str) -> dict:
     def all_of(pattern: str) -> list[str]:
         return sorted(set(re.findall(pattern, s)))
 
+    # Every sale phase on the page (member sale, general sale, a later phase...).
     sales = []
-    for m in re.finditer(r'"start_utc_timestamp":(\d{12,})', s):
-        seg = s[m.start() : m.start() + 1500]
-        title = re.search(r'"title":"([^"]*)"', seg)
-        status = re.search(r'"status":"([^"]*)"', seg)
-        start = dt.datetime.fromtimestamp(int(m.group(1)) / 1000, IST).strftime("%a %d %b %I:%M %p IST")
-        sales.append(f"{title.group(1) if title else '?'} | {status.group(1) if status else '?'} | {start}")
+    for m in re.finditer(r'\{"start_utc_timestamp":(\d+),"end_utc_timestamp":(\d+),"sale_type"', s):
+        seg = s[m.start() : m.start() + 2500]
+
+        def field(name: str) -> str:
+            f = re.search(rf'"{name}":"?([^",}}]*)', seg)
+            return f.group(1) if f else "?"
+
+        def when(ms: str) -> str:
+            if ms == "0":
+                return "TBA"
+            return dt.datetime.fromtimestamp(int(ms) / 1000, IST).strftime("%a %d %b %I:%M %p IST")
+
+        sales.append(
+            f"{field('title')} ({field('sale_type')}): {field('status')}"
+            f", starts {when(m.group(1))}, ends {when(m.group(2))}"
+        )
 
     return {
         "event_state": all_of(r'"event_state":"([^"]*)"'),
@@ -76,16 +90,32 @@ def event_status(html: str) -> dict:
         "button_disabled": all_of(r'"isDisabled":(true|false)'),
         "available_shows": all_of(r'"available_shows":(\d+)'),
         "notify_me": all_of(r'"isNotifyMeEnabled":(true|false)'),
+        "presale": all_of(r'"isPreSale":(true|false)'),
+        "price": all_of(r'"price_display_string":"([^"]*)"'),
         "sales": sorted(set(sales)),
     }
 
 
 def looks_bookable(status: dict) -> bool:
+    not_open_states = {"sold_out", "coming_soon"}
+    not_open_buttons = {"Sold Out", "Notify me", "Coming soon"}
     return (
-        status["event_state"] != ["sold_out"]
-        or "Sold Out" not in status["button"]
-        or any(n != "0" for n in status["available_shows"])
+        any(n != "0" for n in status["available_shows"])
+        or not set(status["event_state"]) <= not_open_states
+        or not set(status["button"]) <= not_open_buttons
     )
+
+
+def summary(status: dict) -> str:
+    lines = [
+        f"State: {', '.join(status['event_state'])}",
+        f"Button: {', '.join(status['button'])}",
+        f"Price: {', '.join(status['price'])}",
+        f"Presale: {', '.join(status['presale'])}  Notify-me: {', '.join(status['notify_me'])}",
+        "Sale phases:",
+    ]
+    lines += [f"- {x}" for x in status["sales"]] or ["- none listed"]
+    return "\n".join(lines)
 
 
 # ---------- District sitemap ----------
@@ -162,74 +192,77 @@ def load_state() -> dict:
 
 
 def main() -> None:
+    now = dt.datetime.now(IST)
+    if ACTIVE_HOURS:
+        lo, hi = (int(x) for x in ACTIVE_HOURS.split("-"))
+        if not lo <= now.hour < hi:
+            print(f"outside {ACTIVE_HOURS} IST, skipping")
+            return
+
     state = load_state()
     first_run = not state
     state.setdefault("failures", {})
-    now = dt.datetime.now(IST)
 
-    def failed(source: str, err: Exception) -> None:
-        n = state["failures"].get(source, 0) + 1
-        state["failures"][source] = n
-        print(f"{source} failed ({n}): {err}", file=sys.stderr)
-        if n == FAILURES_BEFORE_ALERT:
-            notify(f"Ticket checker can't read {source}", f"{n} checks in a row failed: {err}. Check manually.", urgent=False)
+    def run(source: str, check) -> None:
+        try:
+            check()
+            state["failures"][source] = 0
+        except Exception as e:
+            n = state["failures"].get(source, 0) + 1
+            state["failures"][source] = n
+            print(f"{source} failed ({n}): {e}", file=sys.stderr)
+            if n == FAILURES_BEFORE_ALERT:
+                notify(f"Ticket checker can't read {source}", f"{n} checks in a row failed: {e}. Check manually.", urgent=False)
 
-    # 1. Event page
-    try:
-        if "event" not in CHECKS:
-            raise LookupError("skipped")
+    def check_event() -> None:
         status = event_status(fetch(EVENT_URL))
-        state["failures"]["District page"] = 0
         old = state.get("event")
         if old is not None and status != old:
-            changes = "\n".join(f"{k}: {old.get(k)} -> {v}" for k, v in status.items() if old.get(k) != v)
-            head = "TICKETS MAY BE LIVE - Bengaluru ODI" if looks_bookable(status) else "District page changed - Bengaluru ODI"
-            notify(head, f"Open District NOW.\n\n{changes}")
+            new_phases = sorted(set(status["sales"]) - set(old.get("sales", [])))
+            if looks_bookable(status):
+                head = "TICKETS MAY BE LIVE - Bengaluru ODI"
+            elif new_phases:
+                head = "NEW SALE PHASE on District - Bengaluru ODI"
+            else:
+                head = "District page changed - Bengaluru ODI"
+            changed = ", ".join(k for k in status if old.get(k) != status[k])
+            notify(head, f"Open District NOW.\nChanged: {changed}\n\n{summary(status)}")
         elif old is None and looks_bookable(status):
-            notify("TICKETS MAY BE LIVE - Bengaluru ODI", f"Open District NOW.\n\n{status}")
+            notify("TICKETS MAY BE LIVE - Bengaluru ODI", f"Open District NOW.\n\n{summary(status)}")
         state["event"] = status
-        print("event:", json.dumps(status))
-    except LookupError:
-        pass
-    except Exception as e:
-        failed("District page", e)
+        print(summary(status))
 
-    # 2. Sitemap: new India vs Sri Lanka Bengaluru pages
-    try:
+    def check_sitemap() -> None:
         pages = matching_pages(fetch(SITEMAP_URL))
-        state["failures"]["District sitemap"] = 0
         new = sorted(set(pages) - set(state.get("pages", pages if first_run else [])))
         for url in new:
             notify("New District page: India vs Sri Lanka Bengaluru", url, click=url)
         state["pages"] = pages
         print("pages:", pages)
-    except Exception as e:
-        failed("District sitemap", e)
 
-    # 3. News
-    try:
+    def check_news() -> None:
         items = news_items(fetch(NEWS_URL))
-        state["failures"]["Google News"] = 0
         seen = set(state.get("news", [i["link"] for i in items] if first_run else []))
         for it in items:
             if it["link"] not in seen:
-                notify(f"News: {it['title'][:120]}", f"{it['title']}\n{it['date']}", click=it["link"], urgent=True)
+                notify(f"News: {it['title'][:120]}", f"{it['title']}\n{it['date']}", click=it["link"])
         state["news"] = sorted(seen | {i["link"] for i in items})[-300:]
         print("news items:", len(items))
-    except Exception as e:
-        failed("Google News", e)
+
+    if "event" in CHECKS:
+        run("District page", check_event)
+    if "sitemap" in CHECKS:
+        run("District sitemap", check_sitemap)
+    if "news" in CHECKS:
+        run("Google News", check_news)
 
     # Daily "still running" message on the first check after 6 AM IST.
     today = now.strftime("%Y-%m-%d")
-    if state.get("heartbeat") != today and now.hour >= 6:
-        ev = state.get("event", {})
-        notify(
-            "Ticket checker is running",
-            f"Watching District + news today. Current: {ev.get('event_state')} / {ev.get('button')}",
-            urgent=False,
-        )
+    if HEARTBEAT and state.get("heartbeat") != today and now.hour >= 6:
+        notify("Ticket checker is running", "Watching District + news today.", urgent=False)
         state["heartbeat"] = today
 
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
 
 
