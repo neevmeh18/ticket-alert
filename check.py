@@ -41,6 +41,8 @@ STATE_FILE = Path(__file__).with_name("state.json")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 FAILURES_BEFORE_ALERT = 3
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
+# Which checks to run: District blocks cloud servers, so GitHub runs only sitemap,news.
+CHECKS = set(os.environ.get("CHECKS", "event,sitemap,news").split(","))
 
 
 def fetch(url: str) -> str:
@@ -174,6 +176,8 @@ def main() -> None:
 
     # 1. Event page
     try:
+        if "event" not in CHECKS:
+            raise LookupError("skipped")
         status = event_status(fetch(EVENT_URL))
         state["failures"]["District page"] = 0
         old = state.get("event")
@@ -185,6 +189,8 @@ def main() -> None:
             notify("TICKETS MAY BE LIVE - Bengaluru ODI", f"Open District NOW.\n\n{status}")
         state["event"] = status
         print("event:", json.dumps(status))
+    except LookupError:
+        pass
     except Exception as e:
         failed("District page", e)
 

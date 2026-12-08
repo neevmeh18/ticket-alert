@@ -26,7 +26,10 @@ jobs:
           BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
           ALERT_EMAILS: ${{ secrets.ALERT_EMAILS }}
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          # District blocks GitHub's servers; the match page is checked from a home connection.
+          CHECKS: sitemap,news
         run: python3 check.py
+
       - name: Save state
         run: |
           git config user.name "ticket-bot"
